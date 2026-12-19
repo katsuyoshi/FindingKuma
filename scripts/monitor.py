@@ -39,6 +39,10 @@ import cv2
 sys.path.insert(0, str(Path(__file__).parent))
 from detect import (CLASS_PRESETS, COCO_NAMES, CLASS_COLORS, DEFAULT_COLOR,
                      merge_detections, compute_iou, STATIC_IOU_THRESHOLD)
+from motion import find_changed_regions, regions_to_crops
+
+# A previous frame older than this is not used as the comparison baseline
+MAX_BASELINE_GAP = timedelta(minutes=15)
 
 JST = timezone(timedelta(hours=9))
 
@@ -88,15 +92,18 @@ def fetch_river_sites():
     return sorted(sites, key=lambda s: s["id"])
 
 
-def build_river_schedule(site_id, hours):
-    """Build list of (timestamp, url) for the past N hours at 5-min intervals."""
+def build_river_schedule(site_id, hours, extra=0):
+    """Build list of (timestamp, url) for the past N hours at 5-min intervals.
+
+    Newest first. `extra` adds that many older slots (used as diff baselines).
+    """
     now = datetime.now(JST)
     rounded_min = (now.minute // 5) * 5
     current = now.replace(minute=rounded_min, second=0, microsecond=0)
     sn = site_id.zfill(3)
 
     schedule = []
-    slots = int(hours * 12)  # 12 slots per hour (every 5 min)
+    slots = int(hours * 12) + extra  # 12 slots per hour (every 5 min)
     for i in range(slots):
         t = current - timedelta(minutes=i * 5)
         date_str = t.strftime("%Y%m%d")
@@ -182,11 +189,14 @@ def send_discord_notification(webhook_url, camera_name, detections, image_path,
         return False
 
 
-def annotate_image(image_path, detections, save_path):
-    """Draw detection boxes on image and save."""
+def annotate_image(image_path, detections, save_path, regions=None):
+    """Draw detection boxes (and changed regions, if given) on image and save."""
     img = cv2.imread(str(image_path))
     if img is None:
         return
+
+    for x1, y1, x2, y2 in regions or []:
+        cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 255), 1)
 
     for det in detections:
         x1, y1, x2, y2 = [int(v) for v in det["bbox"]]
@@ -203,9 +213,14 @@ def annotate_image(image_path, detections, save_path):
     cv2.imwrite(str(save_path), img)
 
 
-def run_detection(model, image_path, target_classes, confidence, is_custom=False):
-    """Run YOLO detection on a single image."""
-    results = model(str(image_path), conf=confidence, verbose=False)
+def run_detection(model, image, target_classes, confidence, is_custom=False, offset=(0, 0)):
+    """Run YOLO detection on an image path or BGR array.
+
+    `offset` is added to box coordinates (used when `image` is a crop).
+    """
+    ox, oy = offset
+    source = str(image) if isinstance(image, (str, Path)) else image
+    results = model(source, conf=confidence, verbose=False)
     detections = []
     for result in results:
         for box in result.boxes:
@@ -222,9 +237,44 @@ def run_detection(model, image_path, target_classes, confidence, is_custom=False
                 "class": cls_name,
                 "class_id": cls_id,
                 "confidence": round(conf, 4),
-                "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                "bbox": [round(x1 + ox, 1), round(y1 + oy, 1), round(x2 + ox, 1), round(y2 + oy, 1)],
             })
     return detections
+
+
+def detect_full(models, image, target_classes, confidence):
+    """Run all models on a whole image and merge results."""
+    detections = []
+    for model, is_custom in models:
+        detections = merge_detections(
+            detections, run_detection(model, image, target_classes, confidence, is_custom))
+    return detections
+
+
+def detect_changed(models, prev_img, curr_img, target_classes, confidence):
+    """Run detection only on objects that changed since the previous frame.
+
+    Returns (change, detections). `change` is a motion.ChangeResult;
+    detections is empty unless change.status == "ok".
+    """
+    change = find_changed_regions(prev_img, curr_img)
+    if change.status != "ok":
+        return change, []
+
+    # Whole-frame pass: keep only detections on changed pixels (drops static
+    # false positives such as text overlays and trees)
+    detections = [d for d in detect_full(models, curr_img, target_classes, confidence)
+                  if change.is_moving(d["bbox"])]
+
+    # Crop pass: small, distant animals get more pixels in the model input
+    h, w = curr_img.shape[:2]
+    for x1, y1, x2, y2 in regions_to_crops(change.regions, w, h):
+        crop = curr_img[y1:y2, x1:x2]
+        for model, is_custom in models:
+            dets = run_detection(model, crop, target_classes, confidence, is_custom, offset=(x1, y1))
+            dets = [d for d in dets if change.is_moving(d["bbox"])]
+            detections = merge_detections(detections, dets)
+    return change, detections
 
 
 def main():
@@ -247,6 +297,8 @@ def main():
                         help="Model path (default: yolov8n.pt)")
     parser.add_argument("--dual-model", default=None,
                         help="Second model path for dual-model detection (results merged)")
+    parser.add_argument("--full-frame", action="store_true",
+                        help="Detect on whole river images instead of only changed regions")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run detection but don't send notifications")
     args = parser.parse_args()
@@ -283,14 +335,12 @@ def main():
     # Load model(s)
     is_custom = args.model != "yolov8n.pt"
     print(f"Loading model: {args.model}")
-    model = YOLO(args.model)
+    models = [(YOLO(args.model), is_custom)]
 
-    dual_model = None
-    dual_is_custom = False
     if args.dual_model:
         dual_is_custom = args.dual_model != "yolov8n.pt"
         print(f"Loading dual model: {args.dual_model}")
-        dual_model = YOLO(args.dual_model)
+        models.append((YOLO(args.dual_model), dual_is_custom))
 
     now_str = datetime.now(JST).strftime("%Y/%m/%d %H:%M JST")
     slots = int(args.hours * 12)
@@ -299,6 +349,7 @@ def main():
     detected = 0
     notified = 0
     errors = 0
+    skipped = {"global": 0, "no_baseline": 0, "size": 0, "none": 0}
 
     with tempfile.TemporaryDirectory() as tmpdir:
         # --- River cameras: batch scan past N hours ---
@@ -313,34 +364,60 @@ def main():
             total = len(sites) * slots
             print(f"  {len(sites)} sites x {slots} images = {total} images")
             print(f"  Range: past {args.hours}h (5-min intervals)")
+            print(f"  Mode: {'full image' if args.full_frame else 'changed regions only'}")
             print()
 
             count = 0
             notified_by_site = {}  # site_id -> list of {class, bbox}
 
             for site in sites:
-                schedule = build_river_schedule(site["id"], args.hours)
+                # Oldest first; one extra older slot serves as the first baseline
+                extra = 0 if args.full_frame else 1
+                schedule = list(reversed(build_river_schedule(site["id"], args.hours, extra=extra)))
                 cam_name = f"{site['river']} {site['name']}"
+                prev_img, prev_t = None, None
 
-                for t, url in schedule:
-                    count += 1
+                for i, (t, url) in enumerate(schedule):
+                    is_baseline_only = i < extra
+                    if not is_baseline_only:
+                        count += 1
                     time_label = t.strftime("%H:%M")
                     fname = f"{site['id']}_{t.strftime('%Y%m%d%H%M')}.jpg"
                     img_path = Path(tmpdir) / fname
 
                     if not download_image(url, str(img_path)):
+                        if not is_baseline_only:
+                            errors += 1
+                        continue
+
+                    curr_img = cv2.imread(str(img_path))
+                    if curr_img is None:
                         errors += 1
+                        img_path.unlink()
+                        continue
+
+                    if is_baseline_only:
+                        prev_img, prev_t = curr_img, t
+                        img_path.unlink()
                         continue
 
                     scanned += 1
-                    detections = run_detection(model, str(img_path), target_classes, args.confidence, is_custom)
-
-                    # Dual-model: run second model and merge results
-                    if dual_model:
-                        dets2 = run_detection(dual_model, str(img_path), target_classes, args.confidence, dual_is_custom)
-                        detections = merge_detections(detections, dets2)
+                    regions = None
+                    if args.full_frame:
+                        detections = detect_full(models, curr_img, target_classes, args.confidence)
+                    elif prev_img is None or t - prev_t > MAX_BASELINE_GAP:
+                        skipped["no_baseline"] += 1
+                        detections = []
+                    else:
+                        change, detections = detect_changed(
+                            models, prev_img, curr_img, target_classes, args.confidence)
+                        regions = change.regions
+                        if change.status != "ok":
+                            skipped[change.status] += 1
+                    prev_img, prev_t = curr_img, t
 
                     if not detections:
+                        img_path.unlink()
                         continue
 
                     detected += 1
@@ -367,11 +444,11 @@ def main():
 
                     if notify_dets:
                         annotated_path = Path(tmpdir) / f"detected_{fname}"
-                        annotate_image(str(img_path), detections, str(annotated_path))
+                        annotate_image(str(img_path), detections, str(annotated_path), regions)
 
                         if results_dir:
                             save_path = results_dir / f"detected_{fname}"
-                            annotate_image(str(img_path), detections, str(save_path))
+                            annotate_image(str(img_path), detections, str(save_path), regions)
 
                         if args.discord_webhook and not args.dry_run:
                             ok = send_discord_notification(
@@ -387,10 +464,6 @@ def main():
                         # Record notified detections for this site
                         notified_by_site.setdefault(site["id"], []).extend(notify_dets)
 
-                    # Clean up image to save disk
-                    if img_path.exists() and not detections:
-                        img_path.unlink()
-
         # --- Road cameras: current image only ---
         if args.source in ("road", "all"):
             print(f"Scanning {len(ROAD_CAMERAS)} road cameras (current image)...")
@@ -404,12 +477,7 @@ def main():
                     continue
 
                 scanned += 1
-                detections = run_detection(model, str(img_path), target_classes, args.confidence, is_custom)
-
-                # Dual-model: run second model and merge results
-                if dual_model:
-                    dets2 = run_detection(dual_model, str(img_path), target_classes, args.confidence, dual_is_custom)
-                    detections = merge_detections(detections, dets2)
+                detections = detect_full(models, str(img_path), target_classes, args.confidence)
 
                 if not detections:
                     continue
@@ -445,6 +513,9 @@ def main():
     print(f"  Detected: {detected}")
     print(f"  Notified: {notified}")
     print(f"  Errors: {errors}")
+    if not args.full_frame:
+        print(f"  Skipped (river): no change {skipped['none']}, global change {skipped['global']}, "
+              f"no baseline {skipped['no_baseline']}, size mismatch {skipped['size']}")
 
 
 if __name__ == "__main__":
