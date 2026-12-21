@@ -19,6 +19,7 @@ import argparse
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import urllib.request
@@ -326,6 +327,32 @@ def filter_repeats(history, cam_id, dets, seen_at):
     return new_dets
 
 
+def save_sample(dataset_dir, cam_id, cam_name, source, timestamp, img_path,
+                detections, notified, regions=None):
+    """Save the original image and its detections for later model training.
+
+    Layout: <dataset_dir>/samples/YYYY/MM/<cam_id>_<YYYYmmddHHMM>.{jpg,json}
+    `label` starts as "unreviewed"; nearly all are false positives, so the
+    training side treats unreviewed samples as background (no bear).
+    """
+    if not dataset_dir:
+        return
+    stem = f"{cam_id}_{timestamp.strftime('%Y%m%d%H%M')}"
+    out_dir = Path(dataset_dir) / "samples" / timestamp.strftime("%Y") / timestamp.strftime("%m")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(img_path, out_dir / f"{stem}.jpg")
+    meta = {
+        "camera_id": cam_id,
+        "camera_name": cam_name,
+        "source": source,
+        "time": timestamp.isoformat(),
+        "detections": [dict(d, notified=d in notified) for d in detections],
+        "changed_regions": [[round(v, 1) for v in r] for r in regions or []],
+        "label": "unreviewed",
+    }
+    (out_dir / f"{stem}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+
+
 def main():
     parser = argparse.ArgumentParser(description="FindingKuma periodic monitor")
     parser.add_argument("--discord-webhook", default=os.environ.get("DISCORD_WEBHOOK_URL"),
@@ -350,6 +377,8 @@ def main():
                         help="Detect on whole river images instead of only changed regions")
     parser.add_argument("--history", default=None,
                         help="JSON file remembering past notifications, to skip repeats across runs")
+    parser.add_argument("--dataset-dir", default=None,
+                        help="Directory to save original images + detection metadata of notifications")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run detection but don't send notifications")
     args = parser.parse_args()
@@ -498,6 +527,9 @@ def main():
                             save_path = results_dir / f"detected_{fname}"
                             annotate_image(str(img_path), detections, str(save_path), regions)
 
+                        save_sample(args.dataset_dir, site["id"], cam_name, "river", t,
+                                    img_path, detections, notify_dets, regions)
+
                         if args.discord_webhook and not args.dry_run:
                             ok = send_discord_notification(
                                 args.discord_webhook, cam_name, notify_dets,
@@ -548,6 +580,9 @@ def main():
                         ts = datetime.now(JST).strftime("%Y%m%d%H%M")
                         save_path = results_dir / f"detected_{cam_id}_{ts}.jpg"
                         annotate_image(str(img_path), detections, str(save_path))
+
+                    save_sample(args.dataset_dir, cam_id, cam_name, "road", datetime.now(JST),
+                                img_path, detections, notify_dets)
 
                     if args.discord_webhook and not args.dry_run:
                         ok = send_discord_notification(

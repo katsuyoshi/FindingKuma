@@ -46,6 +46,7 @@ jobs:
             --confidence 0.4 \
             --notify-classes bear,wildlife \
             --history state/notify_history.json \
+            --dataset-dir dataset \
             --results-dir results
 
       - name: Upload detected images
@@ -56,3 +57,32 @@ jobs:
           path: results/detected_*.jpg
           retention-days: 30
           if-no-files-found: ignore
+
+      # Keep notified images (originals + metadata) in a private repo for model training.
+      # Only README.md is checked out, so existing images are never downloaded.
+      - name: Push samples to dataset repo
+        if: hashFiles('dataset/samples/**') != ''
+        env:
+          DEPLOY_KEY: ${{ secrets.DATASET_DEPLOY_KEY }}
+        run: |
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "DATASET_DEPLOY_KEY is not set; skipping"
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          echo "$DEPLOY_KEY" > ~/.ssh/dataset_key
+          chmod 600 ~/.ssh/dataset_key
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/dataset_key -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 --filter=blob:none --no-checkout \
+            git@github.com:katsuyoshi/FindingKuma-dataset.git dataset-repo
+          cd dataset-repo
+          git sparse-checkout set --no-cone /README.md
+          git checkout
+          cp -r ../dataset/samples .
+          git add --sparse samples
+          git -c user.name="FindingKuma Actions" -c user.email="actions@users.noreply.github.com" \
+            commit -q -m "Add samples from run ${{ github.run_number }}"
+          for i in 1 2 3; do
+            git push origin HEAD:main && break
+            git pull --rebase origin main
+          done
