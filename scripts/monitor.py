@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from detect import (CLASS_PRESETS, COCO_NAMES, CLASS_COLORS, DEFAULT_COLOR,
                      merge_detections, compute_iou, STATIC_IOU_THRESHOLD)
 from motion import find_changed_regions, regions_to_crops
+from verifier import BearVerifier
 
 # A previous frame older than this is not used as the comparison baseline
 MAX_BASELINE_GAP = timedelta(minutes=15)
@@ -139,7 +140,13 @@ def download_image(url, dest_path):
 def send_discord_notification(webhook_url, camera_name, detections, image_path,
                               source_type, timestamp=None):
     """Send a Discord webhook notification with detection results."""
-    det_list = ", ".join(f"**{d['class']}** ({d['confidence']:.0%})" for d in detections)
+    def describe(d):
+        text = f"**{d['class']}** ({d['confidence']:.0%})"
+        if "bear_score" in d:
+            text += f" クマらしさ {d['bear_score']:.0%}"
+        return text
+
+    det_list = ", ".join(describe(d) for d in detections)
     ts_str = timestamp.strftime("%Y/%m/%d %H:%M") if timestamp else datetime.now(JST).strftime("%Y/%m/%d %H:%M")
 
     content = (
@@ -380,6 +387,8 @@ def main():
                         help="JSON file remembering past notifications, to skip repeats across runs")
     parser.add_argument("--dataset-dir", default=None,
                         help="Directory to save original images + detection metadata of notifications")
+    parser.add_argument("--verifier", default=None,
+                        help="Bear verifier model; its score is shown in notifications (nothing is suppressed)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run detection but don't send notifications")
     args = parser.parse_args()
@@ -422,6 +431,17 @@ def main():
         dual_is_custom = args.dual_model != "yolov8n.pt"
         print(f"Loading dual model: {args.dual_model}")
         models.append((YOLO(args.dual_model), dual_is_custom))
+
+    verifier = None
+    if args.verifier:
+        print(f"Loading verifier: {args.verifier}")
+        verifier = BearVerifier(args.verifier)
+
+    def add_bear_scores(img, dets):
+        if verifier is not None and img is not None:
+            for d in dets:
+                d["bear_score"] = verifier.score(img, d["bbox"])
+                print(f"    bear score {d['class']}: {d['bear_score']:.0%}")
 
     now_str = datetime.now(JST).strftime("%Y/%m/%d %H:%M JST")
     slots = int(args.hours * 12)
@@ -515,6 +535,7 @@ def main():
 
                     # Skip detections already notified for this site (this or earlier runs)
                     new_dets = filter_repeats(history, site["id"], notify_dets, t)
+                    add_bear_scores(curr_img, new_dets)
                     if len(new_dets) < len(notify_dets):
                         repeats += len(notify_dets) - len(new_dets)
                         print(f"    -> repeat of earlier notification, skipped")
@@ -568,6 +589,7 @@ def main():
                                if d["class"] == "bear" or d.get("class_id") in notify_class_ids]
 
                 new_dets = filter_repeats(history, cam_id, notify_dets, datetime.now(JST))
+                add_bear_scores(cv2.imread(str(img_path)), new_dets)
                 if len(new_dets) < len(notify_dets):
                     repeats += len(notify_dets) - len(new_dets)
                     print(f"    -> repeat of earlier notification, skipped")

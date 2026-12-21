@@ -6,6 +6,7 @@ datasets/
 bear_test_*.jpg
 test_*.jpg
 *.pt
+!models/*.pt
 *.onnx
 __pycache__/
 .bundle/

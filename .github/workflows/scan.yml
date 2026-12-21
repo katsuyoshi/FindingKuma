@@ -47,6 +47,7 @@ jobs:
             --notify-classes bear,wildlife \
             --history state/notify_history.json \
             --dataset-dir dataset \
+            --verifier models/bear_verifier_v2.pt \
             --results-dir results
 
       - name: Upload detected images

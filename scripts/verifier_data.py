@@ -38,9 +38,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 from monitor import CLASS_PRESETS, YOLO, detect_full
+from verifier import square_crop
 
 COCO_BEAR_CATEGORY = 23
-CROP_MARGIN = 0.15        # Extra context around a box, per side
 MIN_BOX_SIDE = 24         # Skip boxes smaller than this (pixels)
 TEST_CAMERA_FRACTION = 0.2
 WHITE_V = 170             # HSV value above which a pixel counts as white
@@ -61,18 +61,6 @@ def bear_color(img, segmentation):
     if white > 0.25 and dark > 0.25:
         return "panda"
     return "dark"
-
-
-def square_crop(img, bbox, margin=CROP_MARGIN):
-    """Crop a square around bbox (with margin) so center-cropping keeps the object."""
-    h, w = img.shape[:2]
-    x1, y1, x2, y2 = bbox
-    side = max(x2 - x1, y2 - y1) * (1 + 2 * margin)
-    side = min(side, w, h)
-    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-    sx = int(min(max(cx - side / 2, 0), w - side))
-    sy = int(min(max(cy - side / 2, 0), h - side))
-    return img[sy:sy + int(side), sx:sx + int(side)]
 
 
 def is_test_camera(camera_id):
