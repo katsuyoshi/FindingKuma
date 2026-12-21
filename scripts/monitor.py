@@ -328,7 +328,7 @@ def filter_repeats(history, cam_id, dets, seen_at):
 
 
 def save_sample(dataset_dir, cam_id, cam_name, source, timestamp, img_path,
-                detections, notified, regions=None):
+                detections, notified, regions=None, extra=None):
     """Save the original image and its detections for later model training.
 
     Layout: <dataset_dir>/samples/YYYY/MM/<cam_id>_<YYYYmmddHHMM>.{jpg,json}
@@ -349,6 +349,7 @@ def save_sample(dataset_dir, cam_id, cam_name, source, timestamp, img_path,
         "detections": [dict(d, notified=d in notified) for d in detections],
         "changed_regions": [[round(v, 1) for v in r] for r in regions or []],
         "label": "unreviewed",
+        **(extra or {}),
     }
     (out_dir / f"{stem}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
 
