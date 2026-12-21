@@ -44,6 +44,11 @@ from motion import find_changed_regions, regions_to_crops
 # A previous frame older than this is not used as the comparison baseline
 MAX_BASELINE_GAP = timedelta(minutes=15)
 
+# A detection matching one notified within this period (same camera, class and
+# position) is not notified again. Seeing it again extends the period, so a
+# recurring false positive (e.g. a cobweb lit up every night) stays silent.
+NOTIFY_HISTORY_PERIOD = timedelta(days=7)
+
 JST = timezone(timedelta(hours=9))
 
 # --- Camera sources ---
@@ -277,6 +282,50 @@ def detect_changed(models, prev_img, curr_img, target_classes, confidence):
     return change, detections
 
 
+def load_notify_history(path):
+    """Load {camera_id: [{class, bbox, last}]} and drop expired entries."""
+    if not path or not Path(path).exists():
+        return {}
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    cutoff = datetime.now(JST) - NOTIFY_HISTORY_PERIOD
+    history = {}
+    for cam_id, entries in data.items():
+        kept = [e for e in entries if datetime.fromisoformat(e["last"]) >= cutoff]
+        if kept:
+            history[cam_id] = kept
+    return history
+
+
+def save_notify_history(path, history):
+    if not path:
+        return
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(history, ensure_ascii=False, indent=1))
+
+
+def filter_repeats(history, cam_id, dets, seen_at):
+    """Return detections not already notified for this camera, and record all of them.
+
+    Matching entries get their `last` time refreshed; new ones are added.
+    """
+    entries = history.setdefault(cam_id, [])
+    new_dets = []
+    for det in dets:
+        match = next((e for e in entries
+                      if e["class"] == det["class"]
+                      and compute_iou(det["bbox"], e["bbox"]) >= STATIC_IOU_THRESHOLD), None)
+        if match:
+            match["last"] = max(match["last"], seen_at.isoformat())
+        else:
+            entries.append({"class": det["class"], "bbox": det["bbox"],
+                            "first": seen_at.isoformat(), "last": seen_at.isoformat()})
+            new_dets.append(det)
+    return new_dets
+
+
 def main():
     parser = argparse.ArgumentParser(description="FindingKuma periodic monitor")
     parser.add_argument("--discord-webhook", default=os.environ.get("DISCORD_WEBHOOK_URL"),
@@ -299,6 +348,8 @@ def main():
                         help="Second model path for dual-model detection (results merged)")
     parser.add_argument("--full-frame", action="store_true",
                         help="Detect on whole river images instead of only changed regions")
+    parser.add_argument("--history", default=None,
+                        help="JSON file remembering past notifications, to skip repeats across runs")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run detection but don't send notifications")
     args = parser.parse_args()
@@ -345,9 +396,12 @@ def main():
     now_str = datetime.now(JST).strftime("%Y/%m/%d %H:%M JST")
     slots = int(args.hours * 12)
 
+    history = load_notify_history(args.history)
+
     scanned = 0
     detected = 0
     notified = 0
+    repeats = 0
     errors = 0
     skipped = {"global": 0, "no_baseline": 0, "size": 0, "none": 0}
 
@@ -368,11 +422,11 @@ def main():
             print()
 
             count = 0
-            notified_by_site = {}  # site_id -> list of {class, bbox}
 
             for site in sites:
-                # Oldest first; one extra older slot serves as the first baseline
-                extra = 0 if args.full_frame else 1
+                # Oldest first; two extra older slots serve as the first baseline
+                # (the second covers a missing image, e.g. none at 00:00)
+                extra = 0 if args.full_frame else 2
                 schedule = list(reversed(build_river_schedule(site["id"], args.hours, extra=extra)))
                 cam_name = f"{site['river']} {site['name']}"
                 prev_img, prev_t = None, None
@@ -429,17 +483,11 @@ def main():
                     notify_dets = [d for d in detections
                                    if d["class"] == "bear" or d.get("class_id") in notify_class_ids]
 
-                    # Skip if same detections were already notified for this site
-                    prev = notified_by_site.get(site["id"], [])
-                    new_dets = []
-                    for det in notify_dets:
-                        already = False
-                        for p in prev:
-                            if det["class"] == p["class"] and compute_iou(det["bbox"], p["bbox"]) >= STATIC_IOU_THRESHOLD:
-                                already = True
-                                break
-                        if not already:
-                            new_dets.append(det)
+                    # Skip detections already notified for this site (this or earlier runs)
+                    new_dets = filter_repeats(history, site["id"], notify_dets, t)
+                    if len(new_dets) < len(notify_dets):
+                        repeats += len(notify_dets) - len(new_dets)
+                        print(f"    -> repeat of earlier notification, skipped")
                     notify_dets = new_dets
 
                     if notify_dets:
@@ -460,9 +508,6 @@ def main():
                                 print(f"    -> Discord notification sent")
                             else:
                                 print(f"    -> Discord notification failed")
-
-                        # Record notified detections for this site
-                        notified_by_site.setdefault(site["id"], []).extend(notify_dets)
 
         # --- Road cameras: current image only ---
         if args.source in ("road", "all"):
@@ -489,6 +534,12 @@ def main():
                 notify_dets = [d for d in detections
                                if d["class"] == "bear" or d.get("class_id") in notify_class_ids]
 
+                new_dets = filter_repeats(history, cam_id, notify_dets, datetime.now(JST))
+                if len(new_dets) < len(notify_dets):
+                    repeats += len(notify_dets) - len(new_dets)
+                    print(f"    -> repeat of earlier notification, skipped")
+                notify_dets = new_dets
+
                 if notify_dets:
                     annotated_path = Path(tmpdir) / f"detected_{cam_id}.jpg"
                     annotate_image(str(img_path), detections, str(annotated_path))
@@ -506,12 +557,16 @@ def main():
                         if ok:
                             notified += 1
 
+    if not args.dry_run:
+        save_notify_history(args.history, history)
+
     print()
     print("=" * 50)
     print(f"Scan complete: {now_str}")
     print(f"  Scanned: {scanned}")
     print(f"  Detected: {detected}")
     print(f"  Notified: {notified}")
+    print(f"  Repeats skipped: {repeats}")
     print(f"  Errors: {errors}")
     if not args.full_frame:
         print(f"  Skipped (river): no change {skipped['none']}, global change {skipped['global']}, "

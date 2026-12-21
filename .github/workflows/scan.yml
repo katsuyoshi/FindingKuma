@@ -26,6 +26,15 @@ jobs:
           path: yolov8n.pt
           key: yolov8n-model
 
+      # Notification history carried between runs (to skip repeated false positives).
+      # Each run saves under a new key; restore-keys picks the latest one.
+      - name: Restore notification history
+        uses: actions/cache@v4
+        with:
+          path: state
+          key: notify-history-${{ github.run_id }}
+          restore-keys: notify-history-
+
       - name: Run monitor
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
@@ -36,6 +45,7 @@ jobs:
             --classes japan \
             --confidence 0.4 \
             --notify-classes bear,wildlife \
+            --history state/notify_history.json \
             --results-dir results
 
       - name: Upload detected images

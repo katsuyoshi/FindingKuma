@@ -11,3 +11,4 @@ __pycache__/
 .bundle/
 vendor/bundle/
 .DS_Store
+state/
