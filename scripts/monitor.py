@@ -42,6 +42,7 @@ from detect import (CLASS_PRESETS, COCO_NAMES, CLASS_COLORS, DEFAULT_COLOR,
                      merge_detections, compute_iou, STATIC_IOU_THRESHOLD)
 from motion import find_changed_regions, regions_to_crops
 from verifier import BearVerifier
+from light import is_light
 
 # A previous frame older than this is not used as the comparison baseline
 MAX_BASELINE_GAP = timedelta(minutes=15)
@@ -443,6 +444,20 @@ def main():
                 d["bear_score"] = verifier.score(img, d["bbox"])
                 print(f"    bear score {d['class']}: {d['bear_score']:.0%}")
 
+    def drop_lights(img, dets):
+        """Split off detections that are a light source (street light, glow), marking them."""
+        if img is None:
+            return dets, []
+        kept, lights = [], []
+        for d in dets:
+            if is_light(img, d["bbox"]):
+                d["light"] = True
+                lights.append(d)
+                print(f"    -> {d['class']} is a light source, skipped")
+            else:
+                kept.append(d)
+        return kept, lights
+
     now_str = datetime.now(JST).strftime("%Y/%m/%d %H:%M JST")
     slots = int(args.hours * 12)
 
@@ -452,6 +467,7 @@ def main():
     detected = 0
     notified = 0
     repeats = 0
+    light_skips = 0
     errors = 0
     skipped = {"global": 0, "no_baseline": 0, "size": 0, "none": 0}
 
@@ -535,11 +551,17 @@ def main():
 
                     # Skip detections already notified for this site (this or earlier runs)
                     new_dets = filter_repeats(history, site["id"], notify_dets, t)
-                    add_bear_scores(curr_img, new_dets)
                     if len(new_dets) < len(notify_dets):
                         repeats += len(notify_dets) - len(new_dets)
                         print(f"    -> repeat of earlier notification, skipped")
-                    notify_dets = new_dets
+                    notify_dets, lights = drop_lights(curr_img, new_dets)
+                    light_skips += len(lights)
+                    add_bear_scores(curr_img, notify_dets)
+
+                    if lights and not notify_dets:
+                        # Kept for review only (was a bear wrongly taken for a light?)
+                        save_sample(args.dataset_dir, site["id"], cam_name, "river", t,
+                                    img_path, detections, [], regions)
 
                     if notify_dets:
                         annotated_path = Path(tmpdir) / f"detected_{fname}"
@@ -589,11 +611,17 @@ def main():
                                if d["class"] == "bear" or d.get("class_id") in notify_class_ids]
 
                 new_dets = filter_repeats(history, cam_id, notify_dets, datetime.now(JST))
-                add_bear_scores(cv2.imread(str(img_path)), new_dets)
                 if len(new_dets) < len(notify_dets):
                     repeats += len(notify_dets) - len(new_dets)
                     print(f"    -> repeat of earlier notification, skipped")
-                notify_dets = new_dets
+                road_img = cv2.imread(str(img_path))
+                notify_dets, lights = drop_lights(road_img, new_dets)
+                light_skips += len(lights)
+                add_bear_scores(road_img, notify_dets)
+
+                if lights and not notify_dets:
+                    save_sample(args.dataset_dir, cam_id, cam_name, "road", datetime.now(JST),
+                                img_path, detections, [])
 
                 if notify_dets:
                     annotated_path = Path(tmpdir) / f"detected_{cam_id}.jpg"
@@ -625,6 +653,7 @@ def main():
     print(f"  Detected: {detected}")
     print(f"  Notified: {notified}")
     print(f"  Repeats skipped: {repeats}")
+    print(f"  Light sources skipped: {light_skips}")
     print(f"  Errors: {errors}")
     if not args.full_frame:
         print(f"  Skipped (river): no change {skipped['none']}, global change {skipped['global']}, "
